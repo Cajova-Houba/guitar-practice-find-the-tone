@@ -11,6 +11,7 @@
     <!-- add js -->
     <script src="js/tones.js"></script>
     <script src="js/statistics.js"></script>
+    <script src="js/fretboard.js"></script>
     <script src="js/app.js"></script>
 
     <!-- add bootstrap 5 css -->
@@ -32,6 +33,20 @@
             </div>
             <div class="col-md-5">
                 Tones guessed <span id="guess-counter"></span>
+            </div>
+        </div>
+
+        <!-- audio input settings -->
+        <div class="row ms-2 mt-2 align-items-center">
+            <div class="col-md-3">
+                <label for="input-threshold" class="form-label mb-0">Input threshold: <span id="input-threshold-value">-45</span> dB</label>
+            </div>
+            <div class="col-md-4">
+                <input type="range" class="form-range" id="input-threshold" min="-80" max="-10" value="-45"
+                    oninput="document.getElementById('input-threshold-value').innerText = this.value">
+            </div>
+            <div class="col-md-5 text-muted">
+                Hearing: <span id="detected-tone">-</span>
             </div>
         </div>
 

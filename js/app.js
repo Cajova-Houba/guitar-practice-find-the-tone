@@ -1,15 +1,47 @@
 const TONE_TO_GUESS_ELEMENT_ID = "tone-to-guess";
 const YOUR_TONE_ELEMENT_ID = "your-tone";
-const FRETBOARD_ELEMENT_ID = "fretboard-table";
 const GUESS_COUNTER_ELEMENT_ID = "guess-counter";
 const GUESS_TIMER_ELEMENT_ID = "guess-timer";
 const START_STOP_BUTTON_ELEMENT_ID = "start-stop-button";
 const STATISTICS_DISPLAY_ELEMENT_ID = "statistics-display";
+const INPUT_THRESHOLD_ELEMENT_ID = "input-threshold";
+const DETECTED_TONE_ELEMENT_ID = "detected-tone";
 
 /**
- * 0 - 255
+ * Pitch detection library (McLeod pitch method). It is an ES module, so it's
+ * loaded with a dynamic import() in initAudio().
  */
-const DEFAULT_AUDIO_INPUT_THRESHOLD = 150;
+const PITCHY_URL = "https://cdn.jsdelivr.net/npm/pitchy@4.1.0/+esm";
+
+/**
+ * Minimal input volume in dB (0 = loudest possible signal), used when the
+ * threshold input element is not available.
+ */
+const DEFAULT_AUDIO_INPUT_THRESHOLD = -45;
+
+/**
+ * Minimal clarity (0..1) of a detected pitch for it to be trusted.
+ */
+const MIN_PITCH_CLARITY = 0.9;
+
+/**
+ * Pitch range of a guitar (drop D low string ~73 Hz, high frets ~1400 Hz).
+ * Anything outside is treated as noise.
+ */
+const MIN_PITCH_HZ = 60;
+const MAX_PITCH_HZ = 1500;
+
+/**
+ * How many consecutive frames (~16 ms each) a tone must be detected
+ * before it counts as player's guess.
+ */
+const STABLE_TONE_FRAMES = 6;
+
+/**
+ * How many consecutive frames without a tone are needed before the same
+ * tone can be guessed again, i.e. the player has to re-pluck the string.
+ */
+const SILENCE_FRAMES = 10;
 
 /**
  * Class used to track game state.
@@ -91,10 +123,20 @@ class GuessTime {
  */
 var audioCtx;
 var audioAnalyser;
-var audioBufferLength;
-var audioDataArray;
-var audioGuessSamples = null;
-var audioHandlerState = "idle";
+var audioTimeData;
+var pitchDetector = null;
+
+/**
+ * Tone (without octave) detected in the previous frames and for how many frames in a row.
+ */
+var audioCandidateTone = null;
+var audioCandidateFrames = 0;
+
+/**
+ * Tone that was last evaluated as a guess. A sustained note is evaluated only once.
+ */
+var audioLastGuessedTone = null;
+var audioSilentFrames = 0;
 
 /**
  * Which tone player should guess.
@@ -121,14 +163,6 @@ var gameState = new GameState();
  * Statistics about player's performance.
  */
 var statistics = new Statistics();
-
-function getFretElementId(string, fret) {
-    return "fret-" + string + "-" + fret;
-}
-
-function isFretMarker(fret) {
-    return fret == 3 || fret == 5 || fret == 7 || fret == 9 || fret == 12;
-}
 
 function generateTone() {
     toneToGuess = TONES[Math.floor(Math.random() * TONES.length)];
@@ -167,16 +201,6 @@ function displayWrongTone(tone, octave) {
 }
 
 /**
- * Check if player's guess is correct, display result and generate new tone to guess.
- */ 
-function guess(string, fret) {
-    var tonesOnString = FRET_TO_TONE[string];
-    var toneOnFret = tonesOnString[fret];
-
-    evaluateGuess(toneOnFret, null, () => {animateFret(string, fret, "correct-guess")}, () => {animateFret(string, fret, "incorrect-guess")});
-}
-
-/**
  * Actual logic for evaluating player's guess.
  * 
  * @param {string} tone Tone player has guessed.
@@ -202,15 +226,6 @@ function evaluateGuess(tone, octave, onCorrectCallback, onWrongCallback) {
     }
 
     statistics.storeToCookie(STATISTICS_COOKIE_NAME);
-}
-
-/**
- * Compare player's guess with the correct tone.
- */
-function checkGuess(string, fret) {
-    var tonesOnString = FRET_TO_TONE[string];
-    var toneOnFret = tonesOnString[fret];
-    return toneOnFret === toneToGuess;
 }
 
 function timer() {
@@ -261,40 +276,6 @@ function switchStartStopButtonDisplay() {
     }
 }
 
-function generateFretboard() { 
-    var fretboard = document.getElementById(FRETBOARD_ELEMENT_ID);
-    for (var string = 0; string < 6; string++) {
-        var stringElement = document.createElement("tr");
-        for (var fret = 0; fret < 13; fret++) {
-            var fretElement = document.createElement("td");
-            
-            fretElement.id = getFretElementId(string, fret);
-            fretElement.classList.add("fret");
-
-            if (fret === 0) {
-                fretElement.classList.add("fret-0");
-            } else {
-                fretElement.classList.add("border");
-            }
-
-            if (isFretMarker(fret)) {
-                fretElement.classList.add("fret-marker");
-            }
-
-            fretElement.setAttribute("data-string", string);
-            fretElement.setAttribute("data-fret", fret);
-            fretElement.addEventListener("click", function() {
-                var string = this.getAttribute("data-string");
-                var fret = this.getAttribute("data-fret");
-                guess(parseInt(string), parseInt(fret));
-            });
-            stringElement.appendChild(fretElement);
-        }
-        fretboard.appendChild(stringElement);
-    }
-
-}
-
 function startPauseGame() {
     if (gameState.isStopped() || gameState.isPaused()){
         startGame();
@@ -311,6 +292,8 @@ function pauseGame() {
 }
 
 function startGame() {
+    // called from the Start button click, which allows the browser to start audio processing
+    resumeAudio();
 
     // if the game was stopped, reset statistics, 
     // reset timer and generate new tone
@@ -344,148 +327,141 @@ function stopGame() {
     window.location.href = "statistics.html";
 }
 
+
+/**
+ * Minimal input volume in dB, taken from the threshold input element.
+ */
 function getAudioInputThreshold() {
-    // todo: add input range element and return its value instead
-    return DEFAULT_AUDIO_INPUT_THRESHOLD;
+    var thresholdElement = document.getElementById(INPUT_THRESHOLD_ELEMENT_ID);
+    if (!thresholdElement) {
+        return DEFAULT_AUDIO_INPUT_THRESHOLD;
+    }
+    return Number(thresholdElement.value);
 }
 
 function initAudio() {
     audioCtx = new AudioContext();
     console.log("AudioContext: ", audioCtx);
     console.log("Sample Rate: ", audioCtx.sampleRate);
-    
+
     audioAnalyser = audioCtx.createAnalyser();
-    audioAnalyser.fftSize = 2048;
-    console.log("Analyser: ", audioAnalyser);
+    // longer window = several periods of the low E string, better accuracy
+    audioAnalyser.fftSize = 4096;
+    audioTimeData = new Float32Array(audioAnalyser.fftSize);
 
-    audioBufferLength = audioAnalyser.frequencyBinCount;
-    audioDataArray = new Uint8Array(audioBufferLength);
+    // Browser voice processing (noise suppression, AGC, echo cancellation)
+    // distorts sustained instrument notes, so turn all of it off.
+    const constraints = {
+        audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+        }
+    };
 
-    const constraints = { audio: true };
-    navigator.mediaDevices
-    .getUserMedia(constraints)
-    .then((stream) => {
-        source = audioCtx.createMediaStreamSource(stream);
+    Promise.all([
+        import(PITCHY_URL),
+        navigator.mediaDevices.getUserMedia(constraints),
+    ])
+    .then(([pitchy, stream]) => {
+        pitchDetector = pitchy.PitchDetector.forFloat32Array(audioAnalyser.fftSize);
+
+        var source = audioCtx.createMediaStreamSource(stream);
         source.connect(audioAnalyser);
 
         audioInputHandler();
     })
     .catch(function (err) {
-        console.error("The following gUM error occured: " + err);
+        console.error("Failed to initialise audio input / pitch detector: " + err);
     });
 }
 
-function filterFreqData(rawFrequencyData, rawFrequencyDataLen, threshold) {
-    const filteredData = new Uint8Array(rawFrequencyDataLen);
-    for (let i = 0; i < rawFrequencyDataLen; i++) {
-        if (rawFrequencyData[i] > threshold) {
-            filteredData[i] = rawFrequencyData[i];
-        } else {
-            filteredData[i] = 0;
-        }
+/**
+ * Browsers keep an AudioContext suspended until the user interacts with the page,
+ * so it has to be resumed from a user action (e.g. the Start button).
+ */
+function resumeAudio() {
+    if (audioCtx && audioCtx.state === "suspended") {
+        audioCtx.resume();
     }
-    return filteredData;
 }
 
 /**
- * Use the TONE_FREQ_CHART to determine the tone by frequency.
- * 
- * @param {float} freq 
+ * Convert a frequency to the nearest equal-tempered tone (A4 = 440 Hz).
+ *
+ * @param {number} frequency Frequency in Hz.
+ * @returns {{tone: string, octave: number, cents: number}}
  */
-function findToneByFreq(freq) {
-    
-    for (const toneKey in TONE_FREQ_CHART) {
-        for (let octave = 0; octave < 9; octave++) {
-            const toneFreqs = TONE_FREQ_CHART[toneKey];
-            // upper bound
-            const b1 = toneFreqs[octave] + toneFreqs[octave] * MAX_TONE_DIFF;
-            // lower bound
-            const b0 = toneFreqs[octave] - toneFreqs[octave] * MAX_TONE_DIFF;
-            if (freq >= b0 && freq <= b1) {
-                return [toneKey, octave];
-            }
-        }
-    }
-
-    return [];
+function freqToTone(frequency) {
+    const midi = 12 * Math.log2(frequency / 440) + 69;
+    const n = Math.round(midi);
+    return {
+        tone: TONES[((n % 12) + 12) % 12],
+        octave: Math.floor(n / 12) - 1,
+        cents: Math.round((midi - n) * 100),
+    };
 }
 
+function resetAudioGuessState() {
+    audioCandidateTone = null;
+    audioCandidateFrames = 0;
+    audioLastGuessedTone = null;
+    audioSilentFrames = 0;
+}
+
+/**
+ * Runs every animation frame. Detects the pitch of the audio input and once
+ * a tone is played steadily for STABLE_TONE_FRAMES frames, evaluates it as a guess.
+ * A sustained (ringing) tone is evaluated only once; to guess the same tone again,
+ * the player has to mute the string for a moment and play it again.
+ */
 function audioInputHandler() {
     requestAnimationFrame(audioInputHandler);
 
-    let threshold, filteredData, anyAudio;
-    // simple state machine to handle audio input and guesses
-    switch (audioHandlerState) {
-        case "idle":
-            if (gameState.isRunning()) {
-                audioHandlerState = "listenAudio";
+    pitchDetector.minVolumeDecibels = getAudioInputThreshold();
+    audioAnalyser.getFloatTimeDomainData(audioTimeData);
+    const [pitch, clarity] = pitchDetector.findPitch(audioTimeData, audioCtx.sampleRate);
+    const detectedToneElement = document.getElementById(DETECTED_TONE_ELEMENT_ID);
+
+    // silence, noise, pick attack or a chord
+    if (clarity < MIN_PITCH_CLARITY || pitch < MIN_PITCH_HZ || pitch > MAX_PITCH_HZ) {
+        audioCandidateTone = null;
+        audioCandidateFrames = 0;
+        audioSilentFrames++;
+        if (audioSilentFrames >= SILENCE_FRAMES) {
+            audioLastGuessedTone = null;
+            if (detectedToneElement) {
+                detectedToneElement.innerText = "-";
             }
-            break;
+        }
+        return;
+    }
+    audioSilentFrames = 0;
 
-        case "listenAudio":
-            if (!gameState.isRunning()) {
-                audioHandlerState = "idle";
-            } else {
-                threshold = getAudioInputThreshold();
-                audioAnalyser.getByteFrequencyData(audioDataArray);
-                filteredData = filterFreqData(audioDataArray, audioBufferLength, threshold);
-                anyAudio = filteredData.some((value) => value > 0);
-                
-                if (!anyAudio) {
-                    audioHandlerState = "listenAudio";
-                } else {
-                    audioHandlerState = "startGuess";
-                }
-            }
-            break;
-        
-        case "startGuess":
-            audioGuessSamples = [];
-            audioHandlerState = "collectGuessSamples";
-            break;
-        
-        case "collectGuessSamples":
-            threshold = getAudioInputThreshold();
-            audioAnalyser.getByteFrequencyData(audioDataArray);
-            filteredData = filterFreqData(audioDataArray, audioBufferLength, threshold);
-            anyAudio = filteredData.some((value) => value > 0);
-
-            if (!anyAudio) {
-                audioHandlerState = "endGuess";
-            } else {
-                // select the largest frequency
-                let largestFreqId = -1;
-                for (let i = 0; i < audioBufferLength; i++) {
-                    const frequencyAmount = filteredData[i];
-
-                    if (frequencyAmount > filteredData[largestFreqId] || largestFreqId == -1) {
-                        largestFreqId = i;
-                    }
-                }
-
-                if (largestFreqId != -1) {
-                    audioGuessSamples.push(largestFreqId * audioCtx.sampleRate / audioAnalyser.fftSize);
-                }
-            }
-            break;
-        
-        case "endGuess":
-            // average the samples
-            const sum = audioGuessSamples.reduce((a, b) => a + b, 0);
-            const avgFreq = sum / audioGuessSamples.length;
-            const [tone, octave] = findToneByFreq(avgFreq);
-            audioGuessSamples = [];
-
-            // if the game is not running, go back to idle state and do not evaluate the guess
-            if (!gameState.isRunning()) {
-                audioHandlerState = "idle";
-            } else {
-                // evaluate the guess
-                evaluateGuess(tone, octave);
-                audioHandlerState = "listenAudio";
-            }
-
-            break;
+    const detected = freqToTone(pitch);
+    if (detectedToneElement) {
+        const cents = (detected.cents >= 0 ? "+" : "") + detected.cents;
+        detectedToneElement.innerText = `${detected.tone}${detected.octave} (${cents} ct, ${pitch.toFixed(1)} Hz)`;
     }
 
+    if (!gameState.isRunning()) {
+        resetAudioGuessState();
+        return;
+    }
+
+    // Only the tone name matters for the game (not the octave). Comparing names
+    // also prevents a decaying note jumping an octave from counting as a new guess.
+    if (detected.tone === audioCandidateTone) {
+        audioCandidateFrames++;
+    } else {
+        audioCandidateTone = detected.tone;
+        audioCandidateFrames = 1;
+    }
+
+    if (audioCandidateFrames < STABLE_TONE_FRAMES || detected.tone === audioLastGuessedTone) {
+        return;
+    }
+
+    audioLastGuessedTone = detected.tone;
+    evaluateGuess(detected.tone, detected.octave);
 }

@@ -31,11 +31,6 @@ function generateFretboard() {
 
             fretElement.setAttribute("data-string", string);
             fretElement.setAttribute("data-fret", fret);
-            fretElement.addEventListener("click", function() {
-                var string = this.getAttribute("data-string");
-                var fret = this.getAttribute("data-fret");
-                guess(parseInt(string), parseInt(fret));
-            });
             stringElement.appendChild(fretElement);
         }
         fretboard.appendChild(stringElement);
