@@ -53,18 +53,62 @@ console.log("Canvas: ", canvas);
 console.log("Canvas Context: ", canvasCtx);
 
 
-const constraints = { audio: true };
-navigator.mediaDevices
-    .getUserMedia(constraints)
-    .then((stream) => {
+// pitchy is an ES module; dynamic import() lets this file stay a classic script
+const PITCHY_URL = "https://cdn.jsdelivr.net/npm/pitchy@4.1.0/+esm";
+
+// minimal clarity (0..1) for a pitch reading to be trusted
+const MIN_CLARITY = 0.9;
+// guitar range we care about (drop D low string ~73 Hz, high frets ~1400 Hz)
+const MIN_PITCH_HZ = 60;
+const MAX_PITCH_HZ = 1500;
+// how many consecutive frames must agree before a tone is accepted
+const STABLE_FRAMES = 6;
+
+let pitchDetector = null;
+
+// Browser voice processing (noise suppression, AGC, echo cancellation) distorts
+// sustained instrument notes, so turn all of it off.
+const constraints = {
+    audio: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+    }
+};
+
+Promise.all([
+    import(PITCHY_URL),
+    navigator.mediaDevices.getUserMedia(constraints),
+])
+    .then(([pitchy, stream]) => {
+        // longer window = several periods of the low E string, better accuracy
+        analyser.fftSize = 4096;
+        pitchDetector = pitchy.PitchDetector.forFloat32Array(analyser.fftSize);
+
         source = audioCtx.createMediaStreamSource(stream);
         source.connect(analyser);
 
         visualize();
     })
     .catch(function (err) {
-        console.error("The following gUM error occured: " + err);
+        console.error("Failed to initialise audio input / pitch detector: " + err);
     });
+
+/**
+ * Convert a frequency to the nearest equal-tempered tone (A4 = 440 Hz).
+ *
+ * @param {number} frequency in Hz
+ * @returns {{toneKey: string, octave: number, cents: number}}
+ */
+function freqToTone(frequency) {
+    const midi = 12 * Math.log2(frequency / 440) + 69;
+    const n = Math.round(midi);
+    return {
+        toneKey: TONE_NAME_LOOKUP[((n % 12) + 12) % 12],
+        octave: Math.floor(n / 12) - 1,
+        cents: Math.round((midi - n) * 100),
+    };
+}
 
 
 function filterFreqData(rawFrequencyData, rawFrequencyDataLen, threshold) {
@@ -252,66 +296,71 @@ function visualize() {
 
         draw();
     } else if (visualSetting == "frequencybars") {
-        analyser.fftSize = 2048;
         console.log("Number of audio samples: ", analyser.fftSize);
         const bufferLengthAlt = analyser.frequencyBinCount;
-        console.log("Buffer len: ", bufferLengthAlt);
-        console.log("Frequency Bin Count: ", analyser.frequencyBinCount);
 
-        // See comment above for Float32Array()
+        // spectrum is used for drawing only
         const dataArrayAlt = new Uint8Array(bufferLengthAlt);
+        // raw waveform is used for pitch detection
+        const timeData = new Float32Array(analyser.fftSize);
+
+        // stability tracking: a tone is accepted only after STABLE_FRAMES equal readings
+        let candidateTone = "";
+        let candidateCount = 0;
+        let stableTone = "";
 
         canvasCtx.clearRect(0, 0, WIDTH, HEIGHT);
 
         const drawAlt = () => {
             drawVisual = requestAnimationFrame(drawAlt);
 
-            const inputThreshold = document.getElementById("inputThreshold").value;
-            console.log("Threshold: ", inputThreshold);
+            // minimal input volume in dB (0 = loudest possible signal)
+            pitchDetector.minVolumeDecibels = Number(document.getElementById("inputThreshold").value);
 
             analyser.getByteFrequencyData(dataArrayAlt);
+            analyser.getFloatTimeDomainData(timeData);
 
             canvasCtx.fillStyle = "rgb(0, 0, 0)";
             canvasCtx.fillRect(0, 0, WIDTH, HEIGHT);
 
             const barWidth = (WIDTH / bufferLengthAlt) * 2.5;
             let x = 0;
-            let largestFreqId = -1;
-
-            const filteredData = filterFreqData(dataArrayAlt, bufferLengthAlt, inputThreshold);
-            for (let i = 0; i < bufferLengthAlt; i++) {
-                const frequencyAmount = filteredData[i];
-
-                if (frequencyAmount > filteredData[largestFreqId] || largestFreqId == -1) {
-                    largestFreqId = i;
-                }
-
+            for (let i = 0; i < bufferLengthAlt && x < WIDTH; i++) {
+                const frequencyAmount = dataArrayAlt[i];
                 canvasCtx.fillStyle = "rgb(" + (frequencyAmount + 100) + ",50,50)";
-                canvasCtx.fillRect(
-                    x,
-                    HEIGHT - frequencyAmount / 2,
-                    barWidth,
-                    frequencyAmount / 2
-                );
-
+                canvasCtx.fillRect(x, HEIGHT - frequencyAmount / 2, barWidth, frequencyAmount / 2);
                 x += barWidth + 1;
             }
 
-            if (largestFreqId != -1) {
-                const toneFreq = largestFreqId * audioCtx.sampleRate / analyser.fftSize;
-                // const toneMatch = matchPitchClosest(toneFreq);
-                const toneMatch = matchPitchBoundaries(toneFreq, TONE_D);
-                let tone = "";
-                if (toneMatch["octave"] != -1) {
-                    tone = toneMatch["toneKey"] + toneMatch["octave"];
-                }
-                
+            const [pitch, clarity] = pitchDetector.findPitch(timeData, audioCtx.sampleRate);
+            const toneEl = document.getElementById("tone");
 
-                document.getElementById("tone").innerHTML = largestFreqId * audioCtx.sampleRate / analyser.fftSize + " Hz   "+ tone;
-            } else {
-                document.getElementById("tone").innerHTML = "0 Hz";
+            if (clarity < MIN_CLARITY || pitch < MIN_PITCH_HZ || pitch > MAX_PITCH_HZ) {
+                // silence, noise, pick attack or chord: reset stability tracking
+                candidateTone = "";
+                candidateCount = 0;
+                stableTone = "";
+                toneEl.innerHTML = "-";
+                return;
             }
 
+            const tone = freqToTone(pitch);
+            const toneName = tone.toneKey + tone.octave;
+
+            if (toneName === candidateTone) {
+                candidateCount++;
+            } else {
+                candidateTone = toneName;
+                candidateCount = 1;
+            }
+            if (candidateCount >= STABLE_FRAMES) {
+                stableTone = toneName;
+            }
+
+            const cents = (tone.cents >= 0 ? "+" : "") + tone.cents;
+            toneEl.innerHTML = stableTone
+                ? `${stableTone} (${cents} ct, ${pitch.toFixed(1)} Hz)`
+                : "...";
         };
 
         drawAlt();
